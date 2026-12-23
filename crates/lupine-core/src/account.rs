@@ -177,10 +177,10 @@ impl<S: UserSigner> Account<S> {
         DriveLists::find(&self.relays, self.user).await
     }
 
-    /// Creates a drive and announces it: the descriptor to the user's
-    /// relays and the drive relays, and the drive's lists to both. Fails
-    /// before announcing anything when a server would refuse encrypted
-    /// chunks.
+    /// Creates a drive and announces it to the user's relays and the drive
+    /// relays: its lists, then the descriptor, so that a drive other devices
+    /// see is one they can open. Fails before announcing anything when a
+    /// server would refuse encrypted chunks.
     pub async fn create_drive(
         &self,
         name: &str,
@@ -201,21 +201,28 @@ impl<S: UserSigner> Account<S> {
             servers: servers.to_vec(),
         };
         let announcements = [
-            event.clone(),
             keys.relay_list(lists.relays.iter().cloned())?,
             keys.server_list(&lists.servers)?,
+            event.clone(),
         ];
         let drive = Relays::for_drive(&keys, drive_relays.iter().cloned()).await?;
-        for announcement in &announcements {
-            let sent = self.relays.send_all(announcement).await;
-            let on_drive = drive.send_all(announcement).await;
-            if sent.accepted.is_empty() && on_drive.accepted.is_empty() {
-                drive.shutdown().await;
+        let announced = self.announce(&drive, &announcements).await;
+        drive.shutdown().await;
+        announced?;
+        Ok((FoundDrive { event, descriptor }, lists))
+    }
+
+    /// Stops at the first event that none of the user's relays takes: a new
+    /// device looks nowhere else.
+    async fn announce(&self, drive: &Relays, events: &[Event]) -> Result<()> {
+        for event in events {
+            let sent = self.relays.send_all(event).await;
+            if sent.accepted.is_empty() {
                 return Err(Error::NotPublished(sent.reasons()));
             }
+            drive.send_all(event).await;
         }
-        drive.shutdown().await;
-        Ok((FoundDrive { event, descriptor }, lists))
+        Ok(())
     }
 
     /// The latest kinds 10050 and 10063 of `drive` on the user's relays.
@@ -367,6 +374,67 @@ mod tests {
             account.drives().await.unwrap().is_empty(),
             "nothing announced"
         );
+    }
+
+    #[tokio::test]
+    async fn drives_are_not_created_without_their_lists_on_a_user_relay() {
+        let lists = [Kind::InboxRelays, Kind::BlossomServerList];
+        for refused in [&lists[..], &lists[..1], &lists[1..]] {
+            let user_relay = TestRelay::with(|builder| builder.blacklist_kinds(refused)).await;
+            let drive_relay = TestRelay::start().await;
+            let account = Account::connect(Arc::new(Keys::generate()), [user_relay.url.clone()])
+                .await
+                .unwrap();
+            let servers = [blossom_server(None).await];
+            for _ in 0..2 {
+                let created = account
+                    .create_drive("Lupine", std::slice::from_ref(&drive_relay.url), &servers)
+                    .await;
+                let Err(Error::NotPublished(reasons)) = created else {
+                    panic!("{refused:?}: no other device could open this drive");
+                };
+                assert!(reasons.contains(user_relay.url.as_str()), "{reasons}");
+            }
+            assert!(
+                account.drives().await.unwrap().is_empty(),
+                "nothing visible"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drives_are_not_created_without_their_descriptor_on_a_user_relay() {
+        let user_relay =
+            TestRelay::with(|builder| builder.blacklist_kinds(&[DESCRIPTOR_KIND])).await;
+        let drive_relay = TestRelay::start().await;
+        let account = Account::connect(Arc::new(Keys::generate()), [user_relay.url.clone()])
+            .await
+            .unwrap();
+        let servers = [blossom_server(None).await];
+        let created = account
+            .create_drive("Lupine", std::slice::from_ref(&drive_relay.url), &servers)
+            .await;
+        assert!(matches!(created, Err(Error::NotPublished(_))));
+    }
+
+    #[tokio::test]
+    async fn one_user_relay_that_takes_the_lists_is_enough() {
+        let lists = [Kind::InboxRelays, Kind::BlossomServerList];
+        let refusing = TestRelay::with(|builder| builder.blacklist_kinds(&lists)).await;
+        let (taking, drive_relay) = (TestRelay::start().await, TestRelay::start().await);
+        let user = Arc::new(Keys::generate());
+        let user_relays = [refusing.url.clone(), taking.url.clone()];
+        let account = Account::connect(Arc::clone(&user), user_relays.clone())
+            .await
+            .unwrap();
+        let servers = [blossom_server(None).await];
+        let (_, lists) = account
+            .create_drive("Lupine", std::slice::from_ref(&drive_relay.url), &servers)
+            .await
+            .unwrap();
+        let device = Account::connect(user, user_relays).await.unwrap();
+        let found = device.drives().await.unwrap().remove(0);
+        assert_eq!(device.open(&found).await.unwrap(), lists);
     }
 
     #[tokio::test]

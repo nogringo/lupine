@@ -169,7 +169,7 @@ pub async fn complete<S: UserSigner>(
     let mut rotated = Rotated::default();
     if !rotation.committed {
         progress(Stage::Lists);
-        publish_lists(new, &drive, &rotation.user_relays).await?;
+        publish_lists(&rotation, &drive, new, account).await?;
         (rotated.claimed, rotated.unclaimed) = claim(store, new, &drive, &progress).await;
         let scratch_store = open_scratch(scratch, &moved)?;
         rotated.wrapped = wrap_all(store, &scratch_store, old, new, &progress)?;
@@ -384,36 +384,41 @@ fn vanish_targets(drive: &DriveRecord, user_relays: &[RelayUrl]) -> Vec<RelayUrl
     targets
 }
 
-async fn publish_lists(
-    new: &DriveKeys,
+/// To the drive relays and to the user's, where the other devices look for
+/// them: fails unless one of each takes both lists.
+async fn publish_lists<S: UserSigner>(
+    rotation: &Rotation,
     drive: &DriveRecord,
-    user_relays: &[RelayUrl],
+    new: &DriveKeys,
+    account: Option<&Account<S>>,
 ) -> Result<()> {
     let events = [
         new.relay_list(drive.relays.iter().cloned())?,
         new.server_list(&drive.servers)?,
     ];
     let on_drive = Relays::for_drive(new, drive.relays.clone()).await?;
-    let user = Relays::public(user_relays.to_vec()).await.ok();
-    let mut refused = None;
-    for event in &events {
-        let sent = on_drive.send_all(event).await;
-        if let Some(user) = &user {
-            user.send_all(event).await;
-        }
-        if sent.accepted.is_empty() {
-            refused = Some(sent.reasons());
-            break;
-        }
-    }
+    let sent = send_lists(&on_drive, &events).await;
     on_drive.shutdown().await;
-    if let Some(user) = user {
-        user.shutdown().await;
+    sent?;
+    match account {
+        Some(account) => send_lists(account.relays(), &events).await,
+        None => {
+            let user = Relays::public(rotation.user_relays.clone()).await?;
+            let sent = send_lists(&user, &events).await;
+            user.shutdown().await;
+            sent
+        }
     }
-    match refused {
-        Some(reasons) => Err(Error::NotPublished(reasons)),
-        None => Ok(()),
+}
+
+async fn send_lists(relays: &Relays, lists: &[Event]) -> Result<()> {
+    for list in lists {
+        let sent = relays.send_all(list).await;
+        if sent.accepted.is_empty() {
+            return Err(Error::NotPublished(sent.reasons()));
+        }
     }
+    Ok(())
 }
 
 /// Asks each server that mirrors (BUD-13) to keep every blob the drive
@@ -630,6 +635,7 @@ pub fn remove_scratch(path: &Path) -> Result<()> {
 mod tests {
     use nostr::event::Kind;
     use nostr::key::Keys;
+    use nostr_sdk::local_relay::LocalRelayBuilderNip42;
     use tempfile::TempDir;
 
     use super::*;
@@ -911,6 +917,61 @@ mod tests {
         let rotation = here.store.rotation().unwrap().unwrap();
         assert!(!rotation.committed);
         assert_eq!(s.account.drives().await.unwrap()[0].descriptor.epoch, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotation_commits_only_once_a_user_relay_holds_the_new_lists() {
+        let s = Setup::new().await;
+        let old = s.found.descriptor.keys();
+        let here = s.device();
+        let lists = [Kind::InboxRelays, Kind::BlossomServerList];
+        let refusing = TestRelay::with(|builder| builder.blacklist_kinds(&lists)).await;
+        let signer = Arc::clone(s.account.signer());
+        let account = Account::connect(signer, [refusing.url.clone()])
+            .await
+            .unwrap();
+
+        let new = DriveKeys::from_secret(prepare(&here.store, &old, &account).await.unwrap());
+        for account in [Some(&account), None] {
+            let refused = complete(&here.store, &here.scratch, &old, &new, account, |_| {}).await;
+            let Err(Error::NotPublished(reasons)) = refused else {
+                panic!("{refused:?}");
+            };
+            assert!(reasons.contains(refusing.url.as_str()), "{reasons}");
+        }
+        assert!(!here.store.rotation().unwrap().unwrap().committed);
+        assert!(account.drives().await.unwrap().is_empty());
+        abandon(&here.store, &here.scratch, Some(&new))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_rotation_signs_in_to_the_user_relays_that_ask() {
+        let s = Setup::new().await;
+        let old = s.found.descriptor.keys();
+        let here = s.device();
+        let asking =
+            TestRelay::with(|builder| builder.nip42(LocalRelayBuilderNip42::write())).await;
+        let signer = Arc::clone(s.account.signer());
+        let account = Account::connect(signer, [asking.url.clone()])
+            .await
+            .unwrap();
+
+        let new = DriveKeys::from_secret(prepare(&here.store, &old, &account).await.unwrap());
+        complete(
+            &here.store,
+            &here.scratch,
+            &old,
+            &new,
+            Some(&account),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let found = account.drives().await.unwrap().remove(0);
+        assert_eq!(found.descriptor.epoch, 1);
+        assert_eq!(account.open(&found).await.unwrap(), s.lists);
     }
 
     #[tokio::test]

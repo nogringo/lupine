@@ -38,7 +38,7 @@ pub enum Error {
     Nostr(String),
     #[error("{relay}: {message}")]
     Relay { relay: String, message: String },
-    /// No drive relay accepted the event.
+    /// No relay accepted the event, among those that had to.
     #[error("no relay accepted the event: {0}")]
     NotPublished(String),
     #[error("invalid chunk size {0}")]

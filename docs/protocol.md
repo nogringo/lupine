@@ -77,7 +77,7 @@ Importing it restores the drive without any descriptor: the client reads the ver
 Rotation replaces the drive key, for example after a device is lost. The rotating client:
 
 1. generates a new `drive_secret`, checks with BUD-06 that every server takes uploads from the new key, then signs with the user's key a descriptor with the same `id`, the next `epoch` and the new secret, and the deletion of the older descriptors. It keeps both events, so the steps that follow need only the drive keys and resume after a crash;
-2. publishes the new key's kinds 10050 and 10063, with the same relays and servers;
+2. publishes the new key's kinds 10050 and 10063, with the same relays and servers. It goes no further unless a drive relay and one of the user's write relays accept each;
 3. asks every server that mirrors (BUD-13) to keep each referenced blob for the new key, with a mirror request (`POST /<sha256>`) whose source is that server's own URL for the blob, so no bytes leave the device. Servers that do not mirror keep the blobs under the old key only;
 4. wraps every version it keeps again for the new pubkey, later formats included, and sends the wraps to every drive relay. The plaintext does not change, padding included, so version ids and `epoch` fields stay as they were;
 5. once no drive relay lacks a new wrap, publishes the new descriptor to the user's write relays and to the drive relays, then the deletion of the older ones. From then on the rotation can only be finished;
@@ -99,7 +99,7 @@ The drive key publishes them with existing kinds:
 - kind 10050 (NIP-17): the relays that store the drive's versions. NIP-17 asks relays to serve gift wraps only to their `p`-tagged recipient, after NIP-42 AUTH, so only the drive can download its versions.
 - kind 10063 (BUD-03): the Blossom servers. Every blob is stored on all of them.
 
-Both go to the drive relays and to the user's write relays (NIP-65), where a new device finds the descriptor.
+Both go to the drive relays and to the user's write relays (NIP-65), where a new device finds the descriptor. A client publishes them before the descriptor, and publishes the descriptor only once one of the user's write relays accepted each: a relay may take events from the user and refuse them from the drive key, which it does not know, and a drive whose lists are missing there cannot be opened from another device.
 
 To change them, a client publishes new ones, to the drive relays of both lists and to the user's write relays. Clients look for them at each sync of the drive relays and apply, for each kind, the latest one by `created_at`.
 
