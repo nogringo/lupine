@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use futures::future::try_join_all;
 use futures::{StreamExt, stream};
-use nostr::event::Kind;
+use nostr::event::{Event, Kind};
 use nostr::filter::Filter;
 use nostr::key::PublicKey;
 use nostr::types::RelayUrl;
@@ -33,23 +33,27 @@ pub struct Latest {
 
 impl Latest {
     pub async fn find(relays: &Relays, drive: PublicKey) -> Result<Self> {
-        let filter = Filter::new()
-            .kinds([Kind::InboxRelays, Kind::BlossomServerList])
-            .author(drive);
-        let events = relays.query(&filter).await?;
-        let latest = |kind: Kind| {
-            events
-                .iter()
-                .filter(|e| e.kind == kind && e.pubkey == drive && e.verify().is_ok())
-                .max_by_key(|e| (e.created_at, Reverse(e.id)))
-        };
+        let [relays, servers] = find_events(relays, drive).await?;
         Ok(Self {
-            relays: latest(Kind::InboxRelays)
-                .map(|event| (read_relay_list(event), event.created_at.as_secs())),
-            servers: latest(Kind::BlossomServerList)
-                .map(|event| (read_server_list(event), event.created_at.as_secs())),
+            relays: relays.map(|event| (read_relay_list(&event), event.created_at.as_secs())),
+            servers: servers.map(|event| (read_server_list(&event), event.created_at.as_secs())),
         })
     }
+}
+
+/// The latest kind 10050 of `drive`, then its latest kind 10063.
+async fn find_events(relays: &Relays, drive: PublicKey) -> Result<[Option<Event>; 2]> {
+    let kinds = [Kind::InboxRelays, Kind::BlossomServerList];
+    let events = relays
+        .query(&Filter::new().kinds(kinds).author(drive))
+        .await?;
+    Ok(kinds.map(|kind| {
+        events
+            .iter()
+            .filter(|e| e.kind == kind && e.pubkey == drive && e.verify().is_ok())
+            .max_by_key(|e| (e.created_at, Reverse(e.id)))
+            .cloned()
+    }))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,10 +92,30 @@ pub fn apply(store: &Store, latest: Latest) -> Result<Changed> {
     Ok(changed)
 }
 
+/// Republishes the drive's latest lists, unchanged, to its relays and the
+/// user's that lack them: a user relay may miss a [`change`], and a new
+/// device reads the lists only there. Returns how many took one.
+pub async fn keep(store: &Store, keys: &DriveKeys) -> Result<usize> {
+    let (Some(kept), Some(drive)) = (store.descriptor()?, store.drive()?) else {
+        return Ok(0);
+    };
+    let relays = Relays::for_drive(keys, [drive.relays, kept.user_relays].concat()).await?;
+    let latest = find_events(&relays, keys.public_key()).await;
+    let mut accepted = 0;
+    for event in latest.iter().flatten().flatten() {
+        let lacking = relays.lacking(event).await;
+        accepted += relays.send(event, &lacking).await.accepted.len();
+    }
+    relays.shutdown().await;
+    latest?;
+    Ok(accepted)
+}
+
 /// Publishes new lists to the drive relays, old and new, and to the user's
 /// relays, then applies them on this device. Fails before publishing when
 /// an added server would refuse encrypted chunks, and without applying
-/// anything when no drive relay takes the lists.
+/// anything when no drive relay takes the lists. The user's relays that
+/// miss them get them from [`keep`].
 pub async fn change(
     store: &Store,
     keys: &DriveKeys,
@@ -149,7 +173,7 @@ pub async fn change(
     }
     let on_drive = Relays::for_drive(keys, unique([drive.relays, relays.clone()].concat())).await?;
     let user = match store.descriptor()? {
-        Some(kept) => Relays::public(kept.user_relays).await.ok(),
+        Some(kept) => Relays::for_drive(keys, kept.user_relays).await.ok(),
         None => None,
     };
     let mut refused = None;
@@ -268,13 +292,19 @@ pub async fn fill(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
+
+    use nostr::key::Keys;
+    use nostr_sdk::local_relay::LocalRelayBuilderNip42;
 
     use super::*;
+    use crate::account::Account;
     use crate::content::{self, FileKey, INLINE_CHUNK_LIMIT, TransferOptions};
+    use crate::descriptor::FoundDrive;
     use crate::ids::DriveId;
     use crate::io::MemoryFile;
     use crate::session::DriveSession;
-    use crate::store::DriveRecord;
+    use crate::store::{DescriptorRecord, DriveRecord};
     use crate::testing::{TestBlossom, TestRelay, blossom_server};
 
     fn store(drive: &DriveKeys, relays: &[&TestRelay], servers: &[&str]) -> Arc<Store> {
@@ -404,5 +434,81 @@ mod tests {
         );
         assert_eq!(store.drive().unwrap().unwrap().servers, [server]);
         assert_eq!(store.lists_state().unwrap().fill, 0);
+    }
+
+    /// A drive on `relay`, whose lists are on `user_relay`.
+    async fn created(
+        user_relay: &TestRelay,
+        relay: &TestRelay,
+        server: &str,
+    ) -> (Account<Keys>, FoundDrive, Arc<Store>) {
+        let account = Account::connect(Arc::new(Keys::generate()), [user_relay.url.clone()])
+            .await
+            .unwrap();
+        let servers = [server.to_owned()];
+        let (found, _) = account
+            .create_drive("Lupine", std::slice::from_ref(&relay.url), &servers)
+            .await
+            .unwrap();
+        let store = store(&found.descriptor.keys(), &[relay], &[server]);
+        // Lists are dated to the second: of two made in the same one, the lowest id wins.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        (account, found, store)
+    }
+
+    fn descriptor(found: &FoundDrive, user_relay: &TestRelay) -> DescriptorRecord {
+        DescriptorRecord {
+            event: found.event.clone(),
+            name: "Lupine".into(),
+            user_relays: vec![user_relay.url.clone()],
+        }
+    }
+
+    #[tokio::test]
+    async fn user_relays_that_missed_a_change_get_the_lists_later() {
+        let (user_relay, a, b) = (
+            TestRelay::start().await,
+            TestRelay::start().await,
+            TestRelay::start().await,
+        );
+        let server = blossom_server(None).await;
+        let (account, found, store) = created(&user_relay, &a, &server).await;
+        let drive = found.descriptor.keys();
+        assert_eq!(keep(&store, &drive).await.unwrap(), 0);
+
+        // The store names no user relay yet, so the change reaches none.
+        change(&store, &drive, vec![b.url.clone()], vec![server.clone()])
+            .await
+            .unwrap();
+        let stale = account.open(&found).await.unwrap();
+        assert_eq!(stale.relays, std::slice::from_ref(&a.url));
+
+        a.relay.shutdown();
+        store
+            .set_descriptor(&descriptor(&found, &user_relay))
+            .unwrap();
+        assert_ne!(keep(&store, &drive).await.unwrap(), 0);
+        let lists = account.open(&found).await.unwrap();
+        assert_eq!(lists.relays, std::slice::from_ref(&b.url));
+        assert_eq!(lists.servers, [server]);
+        assert_eq!(keep(&store, &drive).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn changes_reach_the_user_relays_that_ask_for_auth() {
+        let user_relay =
+            TestRelay::with(|builder| builder.nip42(LocalRelayBuilderNip42::write())).await;
+        let (a, b) = (TestRelay::start().await, TestRelay::start().await);
+        let server = blossom_server(None).await;
+        let (account, found, store) = created(&user_relay, &a, &server).await;
+        store
+            .set_descriptor(&descriptor(&found, &user_relay))
+            .unwrap();
+        let drive = found.descriptor.keys();
+        change(&store, &drive, vec![b.url.clone()], vec![server])
+            .await
+            .unwrap();
+        let lists = account.open(&found).await.unwrap();
+        assert_eq!(lists.relays, std::slice::from_ref(&b.url));
     }
 }

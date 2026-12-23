@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use lupine_core::account;
 use lupine_core::drive::DriveKeys;
+use lupine_core::lists;
 use lupine_core::session::{DriveSession, Followed};
 use lupine_core::store::Store;
 use tokio::sync::{Mutex, Notify};
@@ -84,10 +85,12 @@ impl DriveSync {
         self.stop.cancel();
     }
 
-    /// Republishes the descriptor this device signed in with to the relays
-    /// that lack it. Returns how many took it.
+    /// Republishes the descriptor this device signed in with, and the drive's
+    /// lists, to the relays that lack them. Returns how many took one.
     pub async fn keep_descriptor(&self) -> Result<u32, CoreError> {
-        Ok(account::keep_descriptor(&self.store, &self.keys).await? as u32)
+        let descriptor = account::keep_descriptor(&self.store, &self.keys).await?;
+        let lists = lists::keep(&self.store, &self.keys).await?;
+        Ok((descriptor + lists) as u32)
     }
 
     /// The File Provider extension wrote to the local database: take it in
