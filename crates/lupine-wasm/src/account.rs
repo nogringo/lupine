@@ -60,24 +60,30 @@ pub struct SignIn {
     found: tokio::sync::Mutex<Vec<FoundDrive>>,
 }
 
-/// Signs in with an nsec or a `bunker://` link.
+/// Signs in with an nsec or a `bunker://` link, whose signer may wait for
+/// the user until `cancellation`.
 #[wasm_bindgen(js_name = signIn)]
-pub async fn sign_in(key: String, open_url: Function) -> Result<SignIn, CoreError> {
+pub async fn sign_in(
+    key: String,
+    open_url: Function,
+    cancellation: &Cancellation,
+) -> Result<SignIn, CoreError> {
     let key = UserKey::parse(&key, Some(opener(open_url)))?;
-    SignIn::new(WebSigner::Key(key)).await
+    SignIn::new(WebSigner::Key(key), cancellation).await
 }
 
 /// Signs in with a NIP-07 extension. `call(method, params)` runs
 /// `window.nostr[method](...params)` in the page, `nip44.encrypt` and
-/// `nip44.decrypt` included.
+/// `nip44.decrypt` included, until `cancellation`.
 #[wasm_bindgen(js_name = signInWithExtension)]
 pub async fn sign_in_with_extension(
     #[wasm_bindgen(
         unchecked_param_type = "(method: string, params: unknown[]) => Promise<unknown>"
     )]
     call: Function,
+    cancellation: &Cancellation,
 ) -> Result<SignIn, CoreError> {
-    SignIn::new(WebSigner::Extension(Extension::new(call))).await
+    SignIn::new(WebSigner::Extension(Extension::new(call)), cancellation).await
 }
 
 /// A `nostrconnect://` link for a signer app to scan or open.
@@ -118,15 +124,7 @@ impl SignerPairing {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or(CoreError::Cancelled)?;
-        let accepted = tokio::select! {
-            () = self.cancel.cancelled() => Err(CoreError::Cancelled),
-            accepted = key.public_key() => accepted.map_err(CoreError::from),
-        };
-        if let Err(e) = accepted {
-            key.shutdown().await;
-            return Err(e);
-        }
-        SignIn::new(WebSigner::Key(key)).await
+        SignIn::new(WebSigner::Key(key), &self.cancel).await
     }
 
     pub fn cancel(&self) {
@@ -135,16 +133,23 @@ impl SignerPairing {
 }
 
 impl SignIn {
-    async fn new(signer: WebSigner) -> Result<Self, CoreError> {
+    async fn new(signer: WebSigner, cancellation: &Cancellation) -> Result<Self, CoreError> {
         let signer = Arc::new(signer);
-        match Account::sign_in(Arc::clone(&signer), &Discovery::default()).await {
+        let discovery = Discovery::default();
+        let signed_in = tokio::select! {
+            () = cancellation.cancelled() => Err(CoreError::Cancelled),
+            account = Account::sign_in(Arc::clone(&signer), &discovery) => {
+                account.map_err(CoreError::from)
+            }
+        };
+        match signed_in {
             Ok(account) => Ok(Self {
                 account,
                 found: tokio::sync::Mutex::default(),
             }),
             Err(e) => {
                 signer.shutdown().await;
-                Err(e.into())
+                Err(e)
             }
         }
     }
@@ -250,6 +255,7 @@ impl SignIn {
         self.set_up(&path, &found, lists)
     }
 
+    /// Ends the requests that wait for the signer.
     pub async fn close(&self) {
         self.account.shutdown().await;
         self.account.signer().shutdown().await;

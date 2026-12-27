@@ -45,13 +45,15 @@ pub struct SignIn {
     found: tokio::sync::Mutex<Vec<FoundDrive>>,
 }
 
-/// Signs in with an nsec or a `bunker://` link.
+/// Signs in with an nsec or a `bunker://` link, whose signer may wait for
+/// the user until `cancellation`.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn sign_in(
     key: String,
     approval: Box<dyn SignerApproval>,
+    cancellation: Arc<Cancellation>,
 ) -> Result<Arc<SignIn>, CoreError> {
-    SignIn::new(UserKey::parse(&key, Some(opener(approval)))?).await
+    SignIn::new(UserKey::parse(&key, Some(opener(approval)))?, &cancellation).await
 }
 
 /// A `nostrconnect://` link for a signer app to scan or open.
@@ -91,15 +93,7 @@ impl SignerPairing {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or(CoreError::Cancelled)?;
-        let accepted = tokio::select! {
-            () = self.cancel.cancelled() => Err(CoreError::Cancelled),
-            accepted = key.public_key() => accepted.map_err(CoreError::from),
-        };
-        if let Err(e) = accepted {
-            key.shutdown().await;
-            return Err(e);
-        }
-        SignIn::new(key).await
+        SignIn::new(key, &self.cancel).await
     }
 
     pub fn cancel(&self) {
@@ -112,16 +106,23 @@ impl SignIn {
         &self.account
     }
 
-    async fn new(key: UserKey) -> Result<Arc<Self>, CoreError> {
+    async fn new(key: UserKey, cancellation: &Cancellation) -> Result<Arc<Self>, CoreError> {
         let key = Arc::new(key);
-        match Account::sign_in(Arc::clone(&key), &Discovery::default()).await {
+        let discovery = Discovery::default();
+        let signed_in = tokio::select! {
+            () = cancellation.cancelled() => Err(CoreError::Cancelled),
+            account = Account::sign_in(Arc::clone(&key), &discovery) => {
+                account.map_err(CoreError::from)
+            }
+        };
+        match signed_in {
             Ok(account) => Ok(Arc::new(Self {
                 account,
                 found: tokio::sync::Mutex::default(),
             })),
             Err(e) => {
                 key.shutdown().await;
-                Err(e.into())
+                Err(e)
             }
         }
     }
@@ -232,17 +233,23 @@ impl SignIn {
 
     /// Starts a key rotation of `drive`, whose secret is `secret`: signs
     /// the new key's descriptor. Returns the new secret, to keep before
-    /// [`rotate_drive_key`](crate::rotation::rotate_drive_key).
+    /// [`rotate_drive_key`](crate::rotation::rotate_drive_key). Nothing is
+    /// started when cancelled.
     pub async fn prepare_rotation(
         &self,
         drive: Arc<LocalDrive>,
         secret: String,
+        cancellation: Arc<Cancellation>,
     ) -> Result<String, CoreError> {
         let keys = drive.keys(&secret)?;
-        let next = rotation::prepare(&drive.store, &keys, &self.account).await?;
+        let next = tokio::select! {
+            () = cancellation.cancelled() => return Err(CoreError::Cancelled),
+            next = rotation::prepare(&drive.store, &keys, &self.account) => next?,
+        };
         Ok(next.to_secret_hex())
     }
 
+    /// Ends the requests that wait for the signer.
     pub async fn close(&self) {
         self.account.shutdown().await;
         self.account.signer().shutdown().await;

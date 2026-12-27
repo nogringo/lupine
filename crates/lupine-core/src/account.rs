@@ -277,12 +277,17 @@ pub async fn keep_descriptor(store: &Store, keys: &DriveKeys) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
     use nostr::event::{FinalizeEvent, IntoEventBuilder};
     use nostr::key::Keys;
     use nostr::nips::nip65::RelayList;
     use nostr_connect::prelude::{
         NostrConnectKeys, NostrConnectRemoteSigner, NostrConnectRequest, NostrConnectSignerActions,
     };
+    use nostr_sdk::local_relay::LocalRelayBuilderNip42;
+    use tokio::sync::mpsc;
 
     use super::*;
     use crate::identity::UserKey;
@@ -515,5 +520,136 @@ mod tests {
         let found = local.drives().await.unwrap();
         assert_eq!(found[0].descriptor.secret, created.descriptor.secret);
         signer.shutdown().await;
+    }
+
+    /// A remote signer whose user leaves the events of one kind waiting.
+    struct Waiting {
+        kind: Kind,
+        asked: mpsc::UnboundedSender<()>,
+        approved: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl NostrConnectSignerActions for Waiting {
+        fn approve(&self, _: &PublicKey, request: &NostrConnectRequest) -> bool {
+            if let NostrConnectRequest::SignEvent(event) = request
+                && event.kind == self.kind
+            {
+                self.asked.send(()).unwrap();
+                return self.approved.lock().unwrap().recv().is_ok();
+            }
+            true
+        }
+    }
+
+    struct SlowUser {
+        signer: Arc<UserKey>,
+        asked: mpsc::UnboundedReceiver<()>,
+        approve: std::sync::mpsc::Sender<()>,
+        _relay: TestRelay,
+    }
+
+    impl SlowUser {
+        async fn new(user: &Keys, kind: Kind) -> Self {
+            let relay = TestRelay::start().await;
+            let bunker = NostrConnectRemoteSigner::new(
+                NostrConnectKeys::new(Keys::generate(), user.clone()),
+                [relay.url.clone()],
+                None,
+                None,
+            )
+            .unwrap();
+            let signer = UserKey::parse(&bunker.bunker_uri().to_string(), None).unwrap();
+            let (asked, requests) = mpsc::unbounded_channel();
+            let (approve, approved) = std::sync::mpsc::channel();
+            let actions = Waiting {
+                kind,
+                asked,
+                approved: Mutex::new(approved),
+            };
+            // `approve` blocks, and the signer's clock is not the device's.
+            std::thread::spawn(move || {
+                tokio::runtime::Runtime::new()
+                    .unwrap()
+                    .block_on(bunker.serve(actions))
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Self {
+                signer: Arc::new(signer),
+                asked: requests,
+                approve,
+                _relay: relay,
+            }
+        }
+
+        async fn approve_after_an_hour(&mut self) {
+            self.asked.recv().await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60 * 60)).await;
+            tokio::time::resume();
+            self.approve.send(()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_signer_may_take_an_hour() {
+        let user = Keys::generate();
+        let mut slow = SlowUser::new(&user, DESCRIPTOR_KIND).await;
+        let signer = Arc::clone(&slow.signer);
+        let descriptor = Descriptor::generate("Slow");
+        let (sealed, ()) = tokio::join!(descriptor.seal(&*signer), slow.approve_after_an_hour());
+        assert_eq!(sealed.unwrap().pubkey, user.public_key());
+    }
+
+    #[tokio::test]
+    async fn a_user_relay_waits_an_hour_for_the_auth_event() {
+        let user = Keys::generate();
+        let relay = TestRelay::with(|builder| builder.nip42(LocalRelayBuilderNip42::read())).await;
+        let descriptor = Descriptor::generate("Slow");
+        let event = descriptor.seal(&user).await.unwrap();
+        relay.relay.add_event(event).await.unwrap();
+
+        let mut slow = SlowUser::new(&user, Kind::Authentication).await;
+        let account = Account::connect(Arc::clone(&slow.signer), [relay.url.clone()])
+            .await
+            .unwrap();
+        let (drives, ()) = tokio::join!(account.drives(), slow.approve_after_an_hour());
+        assert_eq!(drives.unwrap()[0].descriptor.id, descriptor.id);
+    }
+
+    #[tokio::test]
+    async fn an_event_waits_an_hour_for_the_auth_event() {
+        let user = Keys::generate();
+        let relay = TestRelay::with(|builder| builder.nip42(LocalRelayBuilderNip42::write())).await;
+        let event = Descriptor::generate("Slow").seal(&user).await.unwrap();
+
+        let mut slow = SlowUser::new(&user, Kind::Authentication).await;
+        let account = Account::connect(Arc::clone(&slow.signer), [relay.url.clone()])
+            .await
+            .unwrap();
+        let (sent, ()) = tokio::join!(
+            account.relays().send_all(&event),
+            slow.approve_after_an_hour()
+        );
+        assert_eq!(
+            sent.accepted,
+            std::slice::from_ref(&relay.url),
+            "{:?}",
+            sent.failed
+        );
+        assert!(relay.holds(event.id).await);
+    }
+
+    #[tokio::test]
+    async fn shutting_the_signer_down_ends_its_requests() {
+        let user = Keys::generate();
+        let mut slow = SlowUser::new(&user, DESCRIPTOR_KIND).await;
+        let signer = Arc::clone(&slow.signer);
+        let descriptor = Descriptor::generate("Slow");
+        let cancel = async {
+            slow.asked.recv().await.unwrap();
+            signer.shutdown().await;
+        };
+        let (sealed, ()) = tokio::join!(descriptor.seal(&*signer), cancel);
+        assert!(sealed.is_err());
     }
 }

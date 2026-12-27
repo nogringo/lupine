@@ -118,19 +118,19 @@ final class AppModel {
 
     /// Moves the drive to a new key, which the user signed in as `signIn`
     /// signs. Returns the new recovery key.
-    func rotateKey(signIn: SignIn) async throws -> String {
+    func rotateKey(signIn: SignIn, cancellation: Cancellation) async throws -> String {
         guard let local, let id = info?.id, let secret = try DriveKeychain.secret(drive: id) else {
             throw CoreError.Check(message: "No drive is open.")
         }
-        let next = try await signIn.prepareRotation(drive: local, secret: secret)
+        let next = try await signIn.prepareRotation(drive: local, secret: secret, cancellation: cancellation)
         try DriveKeychain.store(secret: next, drive: id, role: .next)
         info = try local.info()
-        return try await finishRotation(signIn: signIn)
+        return try await finishRotation(signIn: signIn, cancellation: cancellation)
     }
 
     /// Finishes the rotation this Mac started and did not finish.
-    func continueRotation() async throws -> String {
-        try await finishRotation(signIn: nil)
+    func continueRotation(cancellation: Cancellation) async throws -> String {
+        try await finishRotation(signIn: nil, cancellation: cancellation)
     }
 
     /// Gives up the rotation this Mac started, until it announced the new key.
@@ -148,7 +148,7 @@ final class AppModel {
 
     /// Syncing stops while the drive moves to the new key, then the drive
     /// opens again, on the new key once the rotation committed.
-    private func finishRotation(signIn: SignIn?) async throws -> String {
+    private func finishRotation(signIn: SignIn?, cancellation: Cancellation) async throws -> String {
         guard let local, let id = info?.id, let secret = try DriveKeychain.secret(drive: id),
               let next = try DriveKeychain.secret(drive: id, role: .next)
         else {
@@ -160,7 +160,8 @@ final class AppModel {
         defer { rotation = nil }
         do {
             let report = try await rotateDriveKey(
-                drive: local, secret: secret, nextSecret: next, signIn: signIn, observer: RotationReporter(model: self)
+                drive: local, secret: secret, nextSecret: next, signIn: signIn,
+                observer: RotationReporter(model: self), cancellation: cancellation
             )
             if report.unclaimed > 0 {
                 logger.info("\(report.unclaimed) blob copies stay under the previous drive key")
@@ -378,7 +379,8 @@ final class AppModel {
         rotation = RotationProgress(label: "Finishing the key change")
         defer { rotation = nil }
         _ = try await rotateDriveKey(
-            drive: local, secret: current, nextSecret: next, signIn: nil, observer: RotationReporter(model: self)
+            drive: local, secret: current, nextSecret: next, signIn: nil,
+            observer: RotationReporter(model: self), cancellation: Cancellation()
         )
         return try local.info()
     }

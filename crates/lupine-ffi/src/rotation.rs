@@ -9,6 +9,7 @@ use lupine_core::rotation::{self, Stage};
 use crate::CoreError;
 use crate::account::SignIn;
 use crate::local::{LocalDrive, secret_keys};
+use crate::reader::Cancellation;
 
 #[derive(Debug, uniffi::Enum)]
 pub enum RotationStage {
@@ -58,7 +59,8 @@ pub struct RotationReport {
 /// Moves the drive to the key of the rotation this device started, from
 /// `secret`, its current key, to `next_secret`. Stop syncing the drive
 /// first, and open it again after. `sign_in` publishes the descriptor as
-/// the user, when still signed in. Resumes a rotation cut short.
+/// the user, when still signed in. Resumes a rotation cut short, by
+/// `cancellation` or otherwise.
 #[uniffi::export(async_runtime = "tokio")]
 pub async fn rotate_drive_key(
     drive: Arc<LocalDrive>,
@@ -66,20 +68,19 @@ pub async fn rotate_drive_key(
     next_secret: String,
     sign_in: Option<Arc<SignIn>>,
     observer: Box<dyn RotationObserver>,
+    cancellation: Arc<Cancellation>,
 ) -> Result<RotationReport, CoreError> {
     let old = drive.keys(&secret)?;
     let new = secret_keys(&next_secret)?;
     let account = sign_in.as_ref().map(|s| s.account());
     let progress = |stage: Stage| observer.progressed(stage.into());
-    let rotated = rotation::complete(
-        &drive.store,
-        &drive.scratch(),
-        &old,
-        &new,
-        account,
-        progress,
-    )
-    .await?;
+    let scratch = drive.scratch();
+    let rotated = tokio::select! {
+        () = cancellation.cancelled() => return Err(CoreError::Cancelled),
+        rotated = rotation::complete(&drive.store, &scratch, &old, &new, account, progress) => {
+            rotated?
+        }
+    };
     let recovery_key = drive.recovery_key(next_secret)?;
     Ok(RotationReport {
         wrapped: rotated.wrapped as u64,

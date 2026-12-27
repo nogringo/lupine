@@ -6,7 +6,6 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use nostr::event::{AsyncSignEvent, Event, UnsignedEvent};
 use nostr::key::{AsyncGetPublicKey, Keys, PublicKey};
@@ -16,6 +15,7 @@ use nostr::types::{RelayUrl, Url};
 use nostr_connect::client::{AuthUrlHandler, NostrConnect};
 
 use crate::error::{Error, Result};
+use crate::task::NO_TIMEOUT;
 
 /// Where `nostrconnect://` pairings meet.
 pub const NOSTR_CONNECT_RELAYS: [&str; 3] = [
@@ -23,10 +23,6 @@ pub const NOSTR_CONNECT_RELAYS: [&str; 3] = [
     "wss://relay.ditto.pub",
     "wss://relay.primal.net",
 ];
-/// Each request may wait for the user to approve it in the signer.
-const SIGNER_TIMEOUT: Duration = Duration::from_secs(120);
-/// Covers finding the phone and scanning the code.
-const PAIRING_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const APP_NAME: &str = "Lupine";
 
 #[derive(Debug, thiserror::Error)]
@@ -56,7 +52,7 @@ impl UserKey {
         if text.starts_with("bunker://") {
             let uri = NostrConnectUri::parse(text)
                 .map_err(|_| Error::Malformed("invalid bunker:// link"))?;
-            return remote(uri, Keys::generate(), SIGNER_TIMEOUT, open_url);
+            return remote(uri, Keys::generate(), open_url);
         }
         Keys::parse(text)
             .map(Self::Local)
@@ -69,7 +65,7 @@ impl UserKey {
         let keys = Keys::generate();
         let uri = NostrConnectUri::client(keys.public_key(), relays, APP_NAME);
         let link = uri.to_string();
-        Ok((link, remote(uri, keys, PAIRING_TIMEOUT, open_url)?))
+        Ok((link, remote(uri, keys, open_url)?))
     }
 
     pub async fn public_key(&self) -> Result<PublicKey> {
@@ -82,6 +78,7 @@ impl UserKey {
         matches!(self, Self::Remote(_))
     }
 
+    /// Ends the requests under way.
     pub async fn shutdown(&self) {
         if let Self::Remote(signer) = self {
             NostrConnect::clone(signer).shutdown().await;
@@ -89,15 +86,11 @@ impl UserKey {
     }
 }
 
-fn remote(
-    uri: NostrConnectUri,
-    keys: Keys,
-    timeout: Duration,
-    open_url: Option<OpenUrl>,
-) -> Result<UserKey> {
+/// Its requests wait for the user to approve them, however long that takes.
+fn remote(uri: NostrConnectUri, keys: Keys, open_url: Option<OpenUrl>) -> Result<UserKey> {
     crate::relays::install_tls_provider();
     let mut signer =
-        NostrConnect::new(uri, keys, timeout, None).map_err(|e| Error::Nostr(e.to_string()))?;
+        NostrConnect::new(uri, keys, NO_TIMEOUT, None).map_err(|e| Error::Nostr(e.to_string()))?;
     if let Some(open_url) = open_url {
         signer.auth_url_handler(Approval(open_url));
     }

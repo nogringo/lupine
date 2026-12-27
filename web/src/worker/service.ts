@@ -51,6 +51,8 @@ export class Service {
   private repaint?: ReturnType<typeof setTimeout>;
   private opened?: Opened;
   private signIn?: core.SignIn;
+  /** The sign-in that waits for the user's signer or extension. */
+  private signingIn?: core.Cancellation;
   private pairing?: core.SignerPairing;
   private started?: Promise<void>;
 
@@ -73,15 +75,13 @@ export class Service {
 
   /** An nsec or a `bunker://` link. `approve(url)` shows a signer's approval page. */
   async signInWithKey(key: string, approve: (url: string) => void): Promise<Account> {
-    await this.endSignIn();
-    this.signIn = await core.signIn(key, (url: string) => void approve(url));
-    return this.account();
+    return this.waitForUser((cancellation) => core.signIn(key, (url: string) => void approve(url), cancellation));
   }
 
   async signInWithExtension(call: Nip07Call): Promise<Account> {
-    await this.endSignIn();
-    this.signIn = await core.signInWithExtension((method: string, params: unknown[]) => call(method, params));
-    return this.account();
+    return this.waitForUser((cancellation) =>
+      core.signInWithExtension((method: string, params: unknown[]) => call(method, params), cancellation),
+    );
   }
 
   /** A `nostrconnect://` link for a signer app to scan. */
@@ -96,7 +96,9 @@ export class Service {
     const pairing = this.pairing;
     if (!pairing) throw new Error("No signer pairing is under way.");
     try {
-      this.signIn = await pairing.accepted();
+      const signIn = await pairing.accepted();
+      if (this.pairing !== pairing) return await abandon(signIn);
+      this.signIn = signIn;
     } finally {
       if (this.pairing === pairing) this.pairing = undefined;
       pairing.free();
@@ -104,7 +106,10 @@ export class Service {
     return this.account();
   }
 
+  /** Ends the sign-in under way too: an approval that comes later changes nothing. */
   async endSignIn(): Promise<void> {
+    this.signingIn?.cancel();
+    this.signingIn = undefined;
     this.pairing?.cancel();
     this.pairing = undefined;
     const signIn = this.signIn;
@@ -612,6 +617,22 @@ export class Service {
     for (const listener of this.listeners) listener(this.state);
   }
 
+  private async waitForUser(start: (cancellation: core.Cancellation) => Promise<core.SignIn>): Promise<Account> {
+    const ended = this.endSignIn();
+    const cancellation = new core.Cancellation();
+    this.signingIn = cancellation;
+    try {
+      await ended;
+      const signIn = await start(cancellation);
+      if (this.signingIn !== cancellation) return await abandon(signIn);
+      this.signIn = signIn;
+    } finally {
+      if (this.signingIn === cancellation) this.signingIn = undefined;
+      cancellation.free();
+    }
+    return this.account();
+  }
+
   private async account(): Promise<Account> {
     const signIn = this.requireSignIn();
     const [drives, suggested] = await Promise.all([signIn.drives(), signIn.suggestedLists()]);
@@ -627,6 +648,13 @@ export class Service {
     if (!this.opened) throw new Error("No drive is open.");
     return this.opened;
   }
+}
+
+/** The user left this sign-in just as its signer answered. */
+async function abandon(signIn: core.SignIn): Promise<never> {
+  await signIn.close();
+  signIn.free();
+  throw new Error("Cancelled");
 }
 
 /** The previous leader's worker may hold the files a moment after its lock goes. */
