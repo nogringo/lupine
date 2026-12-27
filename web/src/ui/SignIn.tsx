@@ -131,7 +131,7 @@ export function SignIn({ retired, onCreated }: { retired: boolean; onCreated: (r
               account={step.account}
               onBack={step.account.drives.length ? () => begin({ kind: "account", account: step.account }) : back}
               onSubmit={(name, relays, servers) =>
-                attempt("Creating the drive", step, async () => {
+                attempt(step.account.remote ? "Waiting for your signer" : "Creating the drive", step, async () => {
                   onCreated(await lupine.createDrive(name, relays, servers));
                 })
               }

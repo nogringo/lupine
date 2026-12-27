@@ -39,6 +39,13 @@ pub(crate) async fn sleep(duration: Duration) {
     sendable(gloo_timers::future::sleep(duration)).await;
 }
 
+/// For library calls that take no "without a limit". Browsers fire a longer
+/// timer at once.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const NO_TIMEOUT: Duration = Duration::MAX;
+#[cfg(target_family = "wasm")]
+pub(crate) const NO_TIMEOUT: Duration = Duration::from_millis(i32::MAX as u64);
+
 /// `None` when `duration` passes first.
 pub(crate) async fn timeout<F: IntoFuture>(duration: Duration, future: F) -> Option<F::Output> {
     use futures::future::{Either, select};

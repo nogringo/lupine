@@ -11,6 +11,7 @@ final class KeyRotation {
         case intro
         case signIn
         case pairing(link: String)
+        case signingIn
         case working
         case done(recoveryKey: String)
         case failed(String)
@@ -22,6 +23,9 @@ final class KeyRotation {
     private let resuming: Bool
     private var started = false
     private var pairing: SignerPairing?
+    /// Stops the sign-in or the change under way.
+    private var cancellation: Cancellation?
+    private var gaveUp = false
     private var work: Task<Void, Never>?
 
     /// `resuming` finishes the rotation this Mac started, without signing in.
@@ -39,11 +43,7 @@ final class KeyRotation {
         guard resuming, !started else { return }
         started = true
         work = Task {
-            do {
-                step = .done(recoveryKey: try await app.continueRotation())
-            } catch {
-                step = .failed(error.localizedDescription)
-            }
+            await change { try await app.continueRotation(cancellation: $0) }
         }
     }
 
@@ -55,11 +55,17 @@ final class KeyRotation {
     /// An nsec or a `bunker://` link.
     func signIn(key: String) {
         error = nil
+        step = .signingIn
+        let cancellation = Cancellation()
+        self.cancellation = cancellation
         work = Task {
             do {
-                await rotate(with: try await LupineCore.signIn(key: key, approval: SignerPage()))
+                await rotate(
+                    with: try await LupineCore.signIn(key: key, approval: SignerPage(), cancellation: cancellation)
+                )
             } catch where !Task.isCancelled {
                 self.error = error.localizedDescription
+                step = .signIn
             } catch {}
         }
     }
@@ -98,22 +104,42 @@ final class KeyRotation {
         }
     }
 
+    /// Gives up the change, unless the new key is already announced: Lupine
+    /// then finishes it when it opens the drive again.
+    func cancelChange() {
+        gaveUp = true
+        cancellation?.cancel()
+    }
+
     private func stopSignIn() {
         work?.cancel()
         work = nil
+        cancellation?.cancel()
+        cancellation = nil
         pairing?.cancel()
         pairing = nil
     }
 
     private func rotate(with session: SignIn) async {
         pairing = nil
-        step = .working
-        do {
-            step = .done(recoveryKey: try await app.rotateKey(signIn: session))
-        } catch {
-            step = .failed(error.localizedDescription)
+        if !Task.isCancelled {
+            await change { try await app.rotateKey(signIn: session, cancellation: $0) }
         }
         await session.close()
+    }
+
+    private func change(_ rotate: (Cancellation) async throws -> String) async {
+        let cancellation = Cancellation()
+        self.cancellation = cancellation
+        step = .working
+        do {
+            step = .done(recoveryKey: try await rotate(cancellation))
+        } catch {
+            step = .failed(error.localizedDescription)
+            if gaveUp, let info = app.info, info.nextDriveKey != nil, !info.rotationCommitted {
+                await app.cancelRotation()
+            }
+        }
     }
 }
 
@@ -178,6 +204,18 @@ struct KeyRotationView: View {
             }
         case .pairing(let link):
             PairingStep(link: link) { rotation.back() }
+        case .signingIn:
+            HStack(spacing: 12) {
+                ProgressView().controlSize(.small)
+                Text("Signing in...")
+            }
+            Text("A remote signer may ask you to approve Lupine.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Back") { rotation.back() }
+            }
         case .working:
             Text("Changing the Drive Key").font(.title3.bold())
             if let progress = rotation.app.rotation {
@@ -192,12 +230,22 @@ struct KeyRotationView: View {
                     }
                 }
             } else {
-                ProgressView().controlSize(.small)
+                HStack(spacing: 12) {
+                    ProgressView().controlSize(.small)
+                    Text("A remote signer may ask you to approve Lupine.")
+                }
             }
             Text("Keep Lupine open until the change is done. If it quits, it finishes the change when it opens again.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel Change") {
+                    rotation.cancelChange()
+                    dismiss()
+                }
+            }
         case .done(let recoveryKey):
             Text("The drive has a new key. Your other devices will ask you to sign in again, and the previous recovery key no longer opens the drive.")
                 .fixedSize(horizontal: false, vertical: true)

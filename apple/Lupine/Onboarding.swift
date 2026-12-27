@@ -29,6 +29,7 @@ final class Onboarding {
     private let app: AppModel
     private var session: SignIn?
     private var pairing: SignerPairing?
+    private var cancellation: Cancellation?
     private var work: Task<Void, Never>?
 
     init(app: AppModel) {
@@ -48,8 +49,12 @@ final class Onboarding {
 
     /// An nsec or a `bunker://` link.
     func signIn(key: String) {
+        let cancellation = Cancellation()
+        self.cancellation = cancellation
         perform("Signing in", failing: .welcome) {
-            try await self.signedIn(try await LupineCore.signIn(key: key, approval: SignerPage()))
+            try await self.signedIn(
+                try await LupineCore.signIn(key: key, approval: SignerPage(), cancellation: cancellation)
+            )
         }
     }
 
@@ -142,6 +147,8 @@ final class Onboarding {
     private func stop() {
         work?.cancel()
         work = nil
+        cancellation?.cancel()
+        cancellation = nil
         pairing?.cancel()
         pairing = nil
         Task { await closeSession() }
@@ -166,6 +173,7 @@ final class Onboarding {
     }
 
     private func signedIn(_ session: SignIn) async throws {
+        cancellation = nil
         pairing = nil
         guard !Task.isCancelled else {
             await session.close()
